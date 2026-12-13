@@ -4354,13 +4354,17 @@ const currentNextStepsCopy =
 
         </div>
 
-                <div className="mt-4 text-xs text-gray-400">
-          <a href="/payment-terms" className="hover:text-gray-600 hover:underline">
-            Оплата и условия
-          </a>
-          <span className="mx-2">·</span>
-          <span>© 2026 MetricTree</span>
-        </div>
+        <div className="mt-4 text-xs text-gray-400">
+        <a href="/about/" className="hover:text-gray-600 hover:underline">
+        О проекте
+        </a>
+        <span className="mx-2">·</span>
+        <a href="/payment-terms" className="hover:text-gray-600 hover:underline">
+        Оплата и условия
+        </a>
+        <span className="mx-2">·</span>
+        <span>© 2026 MetricTree</span>
+        </div> 
         </div>
       </div>
     )}
