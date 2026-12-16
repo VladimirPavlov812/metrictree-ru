@@ -825,34 +825,43 @@ const handleGenerateExperiment = async (
     "gpt-4.1": 5,
     "gpt-5.5": 10,
     "gigachat-3.5": 2,
+    "yandexgpt-5.1": 5,
   },
   insight: {
     "claude-sonnet-4.6": 8,
     "gpt-4.1": 3,
     "gpt-5.5": 5,
     "gigachat-3.5": 2,
+    "yandexgpt-5.1": 3,
   },
   experiment: {
     "claude-sonnet-4.6": 3,
     "gpt-4.1": 2,
     "gpt-5.5": 5,
     "gigachat-3.5": 1,
+    "yandexgpt-5.1": 2,
   },
   suggestion: {
     "claude-sonnet-4.6": 5,
     "gpt-4.1": 2,
     "gpt-5.5": 1,
     "gigachat-3.5": 1,
+    "yandexgpt-5.1": 2,
   },
   prioritization: {
     "claude-sonnet-4.6": 7,
     "gpt-4.1": 3,
     "gpt-5.5": 10,
     "gigachat-3.5": 1,
+    "yandexgpt-5.1": 3,
   },
   };
 
-
+  useEffect(() => {
+  if (!session?.user?.id && model === "yandexgpt-5.1") {
+    setModel("gpt-4.1");
+  }
+  }, [session, model]);
   // === Приоритизация метрик ===
   const [priorLoading, setPriorLoading] = useState(false);
   const [showPriorModal, setShowPriorModal] = useState(false);
@@ -3488,6 +3497,7 @@ const currentNextStepsCopy =
             <option value="gpt-5.5">GPT-5.5 (экспертная)</option>
             <option value="claude-sonnet-4.6">Claude Sonnet 4.6</option>
             <option value="gigachat-3.5">GigaChat 3.5 Ultra</option>
+            <option value="yandexgpt-5.1">YandexGPT Pro 5.1</option>
             
 
             </select>
@@ -3595,6 +3605,7 @@ const currentNextStepsCopy =
 <option value="gpt-5.5">GPT-5.5 (экспертная)</option>
 <option value="claude-sonnet-4.6">Claude Sonnet 4.6</option>
 <option value="gigachat-3.5">GigaChat 3.5 Ultra</option>
+<option value="yandexgpt-5.1">YandexGPT Pro 5.1</option>
 
 
 </select>

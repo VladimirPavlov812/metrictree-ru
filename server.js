@@ -547,33 +547,38 @@ const CREDIT_COSTS = {
     "gpt-4.1": 5,
     "gpt-5.5": 10,
     "gigachat-3.5": 2,
+    "yandexgpt-5.1": 5,
   },
   insight: {
     "claude-sonnet-4.6": 8,
     "gpt-4.1": 3,
     "gpt-5.5": 5,
     "gigachat-3.5": 2,
+    "yandexgpt-5.1": 3,
   },
   experiment: {
     "claude-sonnet-4.6": 3,
     "gpt-4.1": 2,
     "gpt-5.5": 5,
     "gigachat-3.5": 1,
+    "yandexgpt-5.1": 2,
   },
   suggestion: {
     "claude-sonnet-4.6": 5,
     "gpt-4.1": 2,
     "gpt-5.5": 1,
     "gigachat-3.5": 1,
+    "yandexgpt-5.1": 2,
   },
   prioritization: {
     "claude-sonnet-4.6": 7,
     "gpt-4.1": 3,
     "gpt-5.5": 10,
     "gigachat-3.5": 1,
+    "yandexgpt-5.1": 3,
   },
   metric_description: {
-  "gpt-4.1": 1,
+    "gpt-4.1": 1,
   },
 };
 
@@ -611,6 +616,14 @@ async function consumeCredits(userId, amount) {
 app.post("/api/generate/start", authRequired, async (req, res) => {
   try {
     const { model } = req.body || {};
+    if (
+  model === "yandexgpt-5.1" &&
+  (!process.env.YANDEX_LLM_API_KEY || !process.env.YANDEX_FOLDER_ID)
+) {
+  return res.status(503).json({
+    error: "YandexGPT is not configured",
+  });
+}
     const cost = CREDIT_COSTS.generate[model];
 
     if (!cost) {
@@ -1367,6 +1380,15 @@ app.post("/api/openai", async (req, res) => {
     }
 
         const token = req.cookies[COOKIE_NAME];
+        if (model === "yandexgpt-5.1") {
+  if (!process.env.YANDEX_LLM_API_KEY || !process.env.YANDEX_FOLDER_ID) {
+    return res.status(503).json({
+      error: "YandexGPT is not configured",
+    });
+  }
+
+  
+}
 
     if (operation !== "generate") {
       if (!token) {
@@ -1438,6 +1460,38 @@ app.post("/api/openai", async (req, res) => {
     }
     }
 
+    if (model === "yandexgpt-5.1") {
+  const apiRes = await fetch(
+    "https://ai.api.cloud.yandex.net/v1/chat/completions",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Api-Key ${process.env.YANDEX_LLM_API_KEY}`,
+        "OpenAI-Project": process.env.YANDEX_FOLDER_ID,
+      },
+      body: JSON.stringify({
+        ...body,
+        model: `gpt://${process.env.YANDEX_FOLDER_ID}/yandexgpt-5.1`,
+        temperature: temperature ?? 0.3,
+        max_tokens: 8192,
+        stream: false,
+      }),
+    }
+  );
+
+  const text = await apiRes.text();
+
+  if (!apiRes.ok) {
+    console.error("YandexGPT upstream error", {
+      status: apiRes.status,
+    });
+  }
+
+  return res.status(apiRes.status)
+    .type("application/json")
+    .send(text);
+}
 
     // GPT-4.1 is the default model for the RU version.
     const requestedModel = model || "gpt-4.1";
