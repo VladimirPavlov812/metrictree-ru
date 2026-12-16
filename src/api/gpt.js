@@ -201,6 +201,79 @@ export async function normalizeProductBrief(
 }
 
 
+function buildTreeFromFlatMetrics(result) {
+  const metrics = result?.metrics;
+
+  if (!Array.isArray(metrics) || !metrics.length || metrics.length > 65) {
+    throw new Error("Некорректный список метрик");
+  }
+
+  const nodes = new Map();
+  const types = new Set(["business", "product", "proxy", "counter", "ops"]);
+
+  for (const metric of metrics) {
+    if (
+      !metric ||
+      typeof metric.id !== "string" ||
+      !metric.id.trim() ||
+      typeof metric.name !== "string" ||
+      !metric.name.trim() ||
+      typeof metric.parentId !== "string" ||
+      !types.has(metric.type) ||
+      nodes.has(metric.id)
+    ) {
+      throw new Error("Некорректная или повторяющаяся метрика");
+    }
+
+    nodes.set(metric.id, {
+      id: metric.id,
+      name: metric.name,
+      type: metric.type,
+      children: [],
+    });
+  }
+
+  let root = null;
+
+  for (const metric of metrics) {
+    const node = nodes.get(metric.id);
+
+    if (metric.parentId === "") {
+      if (root) throw new Error("Несколько корневых метрик");
+      root = node;
+    } else {
+      const parent = nodes.get(metric.parentId);
+
+      if (!parent || parent === node) {
+        throw new Error("Некорректная родительская метрика");
+      }
+
+      parent.children.push(node);
+    }
+  }
+
+  if (!root) throw new Error("Корневая метрика отсутствует");
+
+  const visited = new Set();
+
+  function visit(node) {
+    if (visited.has(node.id)) {
+      throw new Error("Цикл в дереве метрик");
+    }
+
+    visited.add(node.id);
+    node.children.forEach(visit);
+  }
+
+  visit(root);
+
+  if (visited.size !== nodes.size) {
+    throw new Error("Дерево содержит несвязанные метрики");
+  }
+
+  return root;
+}
+
 // === Генерация дерева метрик ===
 export async function generateMetricTree(productDescription, model = "gpt-4o-mini", options = {}) {
   // ✅ поддержка строки И объекта (brief)
@@ -209,10 +282,43 @@ export async function generateMetricTree(productDescription, model = "gpt-4o-min
       ? productDescription
       : JSON.stringify(productDescription, null, 2);
 
-  const response = await callOpenAI({
-    model,
-    temperature: 0.5,
-    response_format: { type: "json_object" },
+  const useFlatTree = model === "yandexgpt-5.1";
+
+const response = await callOpenAI({
+  model,
+  temperature: useFlatTree ? 0.2 : 0.5,
+  response_format: useFlatTree
+    ? {
+        type: "json_schema",
+        json_schema: {
+          name: "metric_tree_nodes",
+          schema: {
+            type: "object",
+            properties: {
+              metrics: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    parentId: { type: "string" },
+                    name: { type: "string" },
+                    type: {
+                      type: "string",
+                      enum: ["business", "product", "proxy", "counter", "ops"],
+                    },
+                  },
+                  required: ["id", "parentId", "name", "type"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["metrics"],
+            additionalProperties: false,
+          },
+        },
+      }
+    : { type: "json_object" },
     messages: [
       {
         role: "system",
@@ -316,6 +422,23 @@ SLA соблюдение
 
 Операционные метрики часто влияют на продуктовые, но сами по себе не отражают “ценность” продукта, а отражают производительность процессов.
 
+${useFlatTree ? `
+Верни дерево как плоский список метрик:
+{
+  "metrics": [
+    {"id":"m1","parentId":"","name":"Прибыль","type":"business"},
+    {"id":"m2","parentId":"m1","name":"Выручка","type":"business"},
+    {"id":"m3","parentId":"m2","name":"Количество заказов","type":"product"},
+    {"id":"m4","parentId":"m3","name":"Конверсия","type":"product"}
+  ]
+}
+
+Используй уникальные ID.
+Корневая метрика имеет пустой parentId.
+Все остальные метрики ссылаются на существующего родителя.
+Не используй вложенные массивы children.
+Ориентируйся на 20–35 метрик и минимум 4 уровня глубины.
+` : `
 Формат JSON:
 {
   "id": "m1",
@@ -323,6 +446,7 @@ SLA соблюдение
   "type": "business",
   "children": [...]
 }
+`}
 
 Только JSON.
         `.trim(),
@@ -342,14 +466,34 @@ SLA соблюдение
   if (!raw) throw new Error("Пустой ответ от модели");
 
   try {
-  return {
-  tree: validateMetricTree(parseModelJson(raw)),
-  limitInfo,
-  };
-  } catch (e) {
-    console.error("❌ Ошибка парсинга JSON:", raw);
-    throw new Error("Невалидный JSON от модели");
+  if (
+    useFlatTree &&
+    data?.choices?.[0]?.finish_reason === "length"
+  ) {
+    throw new Error("Модель достигла лимита выходных токенов");
   }
+
+  const parsed = parseModelJson(raw);
+
+  const tree = validateMetricTree(
+    useFlatTree ? buildTreeFromFlatMetrics(parsed) : parsed
+  );
+
+  return { tree, limitInfo };
+
+} catch (e) {
+  if (useFlatTree) {
+    console.error("YandexGPT tree validation error:", {
+      message: e.message,
+      finishReason: data?.choices?.[0]?.finish_reason,
+      usage: data?.usage,
+    });
+  } else {
+    console.error("❌ Ошибка парсинга JSON:", raw);
+  }
+
+  throw new Error("Невалидный JSON от модели");
+}
 }
 
 // === Генерация AI-инсайта ===
