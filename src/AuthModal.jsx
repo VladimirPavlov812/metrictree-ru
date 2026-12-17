@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 
 const AUTH_REASONS = {
   default: "Войдите, чтобы сохранять проекты и продолжать работу.",
@@ -42,12 +42,145 @@ export default function AuthModal({ open, onClose, onAuth, reason = "default" })
 
   const [message, setMessage] = useState("");
 
+  const [yandexLoading, setYandexLoading] = useState(false);
+  const [linkYandex, setLinkYandex] = useState(false);
+
+  const yandexCleanupRef = useRef(null);
+
+  useEffect(() => {
+  if (!open) {
+    yandexCleanupRef.current?.();
+    setYandexLoading(false);
+    setLinkYandex(false);
+  }
+
+  return () => yandexCleanupRef.current?.();
+  }, [open]);
+
   useEffect(() => {
   if (open) {
     setMode(reason === "default" ? "login" : "register");
     setMessage("");
   }
   }, [open, reason]);  
+
+  const startYandexAuth = () => {
+  if (yandexCleanupRef.current) return;
+
+  const flowId = Array.from(
+    crypto.getRandomValues(new Uint8Array(16)),
+    (byte) => byte.toString(16).padStart(2, "0")
+  ).join("");
+
+  const params = new URLSearchParams({
+    flow: flowId,
+    ref: referralCode || "",
+  });
+
+  setYandexLoading(true);
+  setLinkYandex(false);
+  setMessage("");
+
+  let popup;
+  let channel;
+  let timeout;
+  let finished = false;
+
+  const cleanup = () => {
+    window.removeEventListener("message", receiveMessage);
+    channel?.close();
+    clearTimeout(timeout);
+
+    try {
+      popup?.close();
+    } catch {}
+
+    yandexCleanupRef.current = null;
+  };
+
+  const handleResult = async (result) => {
+    if (
+      finished ||
+      result?.type !== "metrictree-yandex-auth" ||
+      result.flowId !== flowId
+    ) {
+      return;
+    }
+
+    finished = true;
+    cleanup();
+
+    try {
+      if (result.status === "success") {
+        const res = await fetch("/api/auth/me");
+        const data = await res.json();
+
+        if (!res.ok || !data.user) {
+          throw new Error("Не удалось получить данные аккаунта");
+        }
+
+        if (result.isNewRegistration) {
+          sessionStorage.removeItem("metrictree_referral_code");
+        }
+
+        onAuth?.(data.user, result.isNewRegistration);
+        onClose();
+
+      } else if (result.status === "link_required") {
+        setEmail(result.email);
+        setPassword("");
+        setMode("login");
+        setLinkYandex(true);
+        setMessage("Введите пароль MetricTree для привязки Яндекс ID.");
+
+      } else {
+        setMessage(result.message || "Ошибка авторизации через Яндекс");
+      }
+    } catch (e) {
+      setMessage(e.message);
+    } finally {
+      setYandexLoading(false);
+    }
+  };
+
+  const receiveMessage = (event) => {
+    if (
+      event.origin === window.location.origin &&
+      event.source === popup
+    ) {
+      handleResult(event.data);
+    }
+  };
+
+  window.addEventListener("message", receiveMessage);
+
+  if ("BroadcastChannel" in window) {
+    channel = new BroadcastChannel("metrictree-yandex");
+    channel.onmessage = (event) => handleResult(event.data);
+  }
+
+  yandexCleanupRef.current = cleanup;
+
+  popup = window.open(
+    `/api/auth/yandex/start?${params.toString()}`,
+    `metrictree_yandex_${flowId}`,
+    "popup=yes,width=500,height=650"
+  );
+
+  if (!popup) {
+    cleanup();
+    setYandexLoading(false);
+    setMessage("Разрешите всплывающие окна в браузере.");
+    return;
+  }
+
+  timeout = setTimeout(() => {
+    finished = true;
+    cleanup();
+    setYandexLoading(false);
+    setMessage("Время авторизации истекло. Попробуйте ещё раз.");
+  }, 10 * 60 * 1000);
+  };
 
   if (!open) return null;
 
@@ -95,6 +228,9 @@ export default function AuthModal({ open, onClose, onAuth, reason = "default" })
         body: JSON.stringify({
         email,
         password,
+        ...(mode === "login" && linkYandex
+        ? { linkYandex: true }
+        : {}),
         ...(mode === "register" && referralCode
         ? { referralCode }
         : {}),
@@ -123,7 +259,7 @@ export default function AuthModal({ open, onClose, onAuth, reason = "default" })
 
   return (
     <div className="fixed inset-0 bg-black bg-opacity-40 flex items-center justify-center z-[9999] backdrop-blur-sm">
-      <div className="bg-white rounded-2xl shadow-2xl p-6 w-[420px] max-w-[92vw] border border-gray-200">
+      <div className="bg-white rounded-2xl shadow-2xl p-6 w-[420px] max-w-[92vw] max-h-[90vh] overflow-y-auto border border-gray-200">
 
         <div className="flex items-start justify-between gap-4 mb-4">
           <div>
@@ -201,6 +337,43 @@ export default function AuthModal({ open, onClose, onAuth, reason = "default" })
           </button>
         </div>
 
+        {mode !== "forgot" && (
+  <>
+    <button
+      type="button"
+      disabled={loading}
+      onClick={yandexLoading
+        ? () => {
+            yandexCleanupRef.current?.();
+            setYandexLoading(false);
+            setMessage("");
+          }
+        : startYandexAuth}
+      className="w-full flex items-center justify-center gap-3 border border-gray-300 rounded-xl py-3 mb-4 hover:bg-gray-50 transition font-medium disabled:opacity-50"
+    >
+      <span className="bg-[#FC3F1D] text-white rounded-full w-6 h-6 flex items-center justify-center font-bold">
+        Я
+      </span>
+
+      {yandexLoading
+        ? "Отменить авторизацию"
+        : "Войти с Яндекс ID"}
+    </button>
+
+    <div className="flex items-center gap-3 mb-4">
+      <div className="flex-1 border-t border-gray-200" />
+      <span className="text-sm text-gray-400">или</span>
+      <div className="flex-1 border-t border-gray-200" />
+    </div>
+
+    {message && (
+      <p className="text-sm text-gray-700 mb-3">
+        {message}
+      </p>
+    )}
+  </>
+)}
+
         <label className="block text-sm text-gray-700 mb-1">
           Email
         </label>
@@ -264,7 +437,7 @@ export default function AuthModal({ open, onClose, onAuth, reason = "default" })
 
         <button
           onClick={mode === "forgot" ? requestPasswordReset : submit}
-          disabled={!email || (mode === "register" && password.length < 8) || loading}
+          disabled={!email || (mode === "register" && password.length < 8) || loading || yandexLoading}
           className="w-full bg-[#ffdd2d] text-black rounded-xl px-4 py-2 hover:brightness-95 disabled:opacity-50 transition font-medium"
         >
         {loading

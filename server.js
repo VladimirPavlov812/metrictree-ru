@@ -101,6 +101,367 @@ function authRequired(req, res, next) {
 }
 
 // -----------------------
+// YANDEX ID OAUTH
+// -----------------------
+
+const YANDEX_STATE_COOKIE = "metrictree_yandex_state";
+
+function yandexOAuthKey() {
+  return crypto
+    .createHmac("sha256", process.env.JWT_SECRET)
+    .update("metrictree-yandex-oauth")
+    .digest();
+}
+
+function yandexCookieOptions() {
+  return {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/api/auth/yandex",
+  };
+}
+
+app.get("/api/auth/yandex/start", (req, res) => {
+  const clientId = process.env.YANDEX_OAUTH_CLIENT_ID;
+  const clientSecret = process.env.YANDEX_OAUTH_CLIENT_SECRET;
+  const redirectUri = process.env.YANDEX_OAUTH_REDIRECT_URI;
+
+  if (!clientId || !clientSecret || !redirectUri) {
+    return res.status(503).send("Yandex ID is not configured");
+  }
+
+  const flowId = String(req.query.flow || "");
+
+  if (!/^[a-f0-9]{32}$/.test(flowId)) {
+    return res.status(400).send("Invalid OAuth flow");
+  }
+
+  const state = crypto.randomBytes(32).toString("hex");
+  const verifier = crypto.randomBytes(32).toString("base64url");
+
+  const challenge = crypto
+    .createHash("sha256")
+    .update(verifier)
+    .digest("base64url");
+
+  const referralCode = String(req.query.ref || "")
+    .trim()
+    .toUpperCase()
+    .slice(0, 19);
+
+  const stateToken = jwt.sign(
+    { state, verifier, flowId, referralCode },
+    yandexOAuthKey(),
+    {
+      expiresIn: "10m",
+      audience: "metrictree-yandex-state",
+    }
+  );
+
+  res.cookie(YANDEX_STATE_COOKIE, stateToken, {
+    ...yandexCookieOptions(),
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const url = new URL("https://oauth.yandex.ru/authorize");
+
+  url.search = new URLSearchParams({
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  }).toString();
+
+  res.redirect(url.toString());
+});
+
+const YANDEX_LINK_COOKIE = "metrictree_yandex_link";
+
+function yandexLinkCookieOptions() {
+  return {
+    ...yandexCookieOptions(),
+    path: "/api/auth/login",
+  };
+}
+
+function sendYandexResult(res, flowId, result) {
+  const origin = new URL(
+    process.env.YANDEX_OAUTH_REDIRECT_URI
+  ).origin;
+
+  const message = JSON.stringify({
+    type: "metrictree-yandex-auth",
+    flowId,
+    ...result,
+  }).replace(/</g, "\\u003c");
+
+  const nonce = crypto.randomBytes(16).toString("base64");
+
+  res.set("Cache-Control", "no-store");
+  res.set("Referrer-Policy", "no-referrer");
+  res.set(
+    "Content-Security-Policy",
+    `default-src 'none'; script-src 'nonce-${nonce}'; frame-ancestors 'none'`
+  );
+
+  return res.type("html").send(`
+    <!DOCTYPE html>
+    <html lang="ru">
+      <meta charset="UTF-8">
+      <title>MetricTree</title>
+      <body>
+        <p>Авторизация завершена. Можно закрыть окно.</p>
+        <script nonce="${nonce}">
+          const message = ${message};
+
+          try {
+            window.opener?.postMessage(
+              message,
+              ${JSON.stringify(origin)}
+            );
+          } catch {}
+
+          try {
+            const channel = new BroadcastChannel("metrictree-yandex");
+            channel.postMessage(message);
+            channel.close();
+          } catch {}
+
+          setTimeout(() => window.close(), 500);
+        </script>
+      </body>
+    </html>
+  `);
+}
+
+app.get("/api/auth/yandex/callback", async (req, res) => {
+  let oauth;
+  let client;
+
+  try {
+    oauth = jwt.verify(
+      req.cookies[YANDEX_STATE_COOKIE],
+      yandexOAuthKey(),
+      {
+        audience: "metrictree-yandex-state",
+        algorithms: ["HS256"],
+      }
+    );
+  } catch {
+    return res.status(400).send("OAuth session expired");
+  }
+
+  res.clearCookie(
+    YANDEX_STATE_COOKIE,
+    yandexCookieOptions()
+  );
+
+  if (req.query.state !== oauth.state) {
+    return res.status(400).send("Invalid OAuth state");
+  }
+
+  if (req.query.error || typeof req.query.code !== "string") {
+    return sendYandexResult(res, oauth.flowId, {
+      status: "error",
+      message: "Авторизация через Яндекс отменена",
+    });
+  }
+
+  try {
+    const tokenRes = await fetch(
+      "https://oauth.yandex.ru/token",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+        },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: req.query.code,
+          client_id: process.env.YANDEX_OAUTH_CLIENT_ID,
+          client_secret: process.env.YANDEX_OAUTH_CLIENT_SECRET,
+          code_verifier: oauth.verifier,
+        }),
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+
+    if (!tokenRes.ok) {
+      throw new Error("Yandex token exchange failed");
+    }
+
+    const tokenData = await tokenRes.json();
+
+    const infoRes = await fetch(
+      "https://login.yandex.ru/info?format=json",
+      {
+        headers: {
+          Authorization: `OAuth ${tokenData.access_token}`,
+        },
+        signal: AbortSignal.timeout(15000),
+      }
+    );
+
+    if (!infoRes.ok) {
+      throw new Error("Yandex user information failed");
+    }
+
+    const info = await infoRes.json();
+    const yandexId = String(info.id || "");
+    const email = normalizeEmail(info.default_email);
+
+    if (
+      !yandexId ||
+      !email ||
+      !email.includes("@") ||
+      info.client_id !== process.env.YANDEX_OAUTH_CLIENT_ID
+    ) {
+      throw new Error("Invalid Yandex account");
+    }
+
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    const existing = await client.query(
+      `SELECT id, email, created_at
+       FROM users
+       WHERE yandex_id = $1
+       FOR UPDATE`,
+      [yandexId]
+    );
+
+    let user = existing.rows[0];
+    let isNewRegistration = false;
+
+    if (!user) {
+      const byEmail = await client.query(
+        `SELECT id, email, yandex_id
+         FROM users
+         WHERE email = $1
+         FOR UPDATE`,
+        [email]
+      );
+
+      if (byEmail.rows.length) {
+        const account = byEmail.rows[0];
+
+        await client.query("COMMIT");
+
+        if (account.yandex_id) {
+          return sendYandexResult(res, oauth.flowId, {
+            status: "error",
+            message: "Email уже связан с другим аккаунтом Яндекса",
+          });
+        }
+
+        const linkToken = jwt.sign(
+          { email, yandexId },
+          yandexOAuthKey(),
+          {
+            expiresIn: "10m",
+            audience: "metrictree-yandex-link",
+          }
+        );
+
+        res.cookie(YANDEX_LINK_COOKIE, linkToken, {
+          ...yandexLinkCookieOptions(),
+          maxAge: 10 * 60 * 1000,
+        });
+
+        return sendYandexResult(res, oauth.flowId, {
+          status: "link_required",
+          email,
+          message: "Подтвердите пароль существующего аккаунта",
+        });
+      }
+
+      let referrerId = null;
+
+      if (oauth.referralCode) {
+        const referrer = await client.query(
+          "SELECT id FROM users WHERE referral_code = $1",
+          [oauth.referralCode]
+        );
+
+        if (!referrer.rows.length) {
+          throw new Error("Referral code not found");
+        }
+
+        referrerId = referrer.rows[0].id;
+      }
+
+      const created = await client.query(
+        `INSERT INTO users
+           (email, yandex_id, password_hash, referral_code)
+         VALUES ($1, $2, NULL, $3)
+         RETURNING id, email, created_at`,
+        [email, yandexId, generateReferralCode()]
+      );
+
+      user = created.rows[0];
+
+      await client.query(
+        `INSERT INTO credit_balances
+           (user_id, free_credits, paid_credits)
+         VALUES ($1, $2, 0)`,
+        [user.id, referrerId ? 80 : 30]
+      );
+
+      if (referrerId) {
+        await client.query(
+          `INSERT INTO referrals
+             (referrer_id, referred_id, activated_at)
+           VALUES ($1, $2, NOW())`,
+          [referrerId, user.id]
+        );
+
+        const bonus = await client.query(
+          `UPDATE credit_balances
+           SET free_credits = free_credits + 100,
+               updated_at = NOW()
+           WHERE user_id = $1`,
+          [referrerId]
+        );
+
+        if (bonus.rowCount !== 1) {
+          throw new Error("Failed to award referral bonus");
+        }
+      }
+
+      isNewRegistration = true;
+    }
+
+    await client.query("COMMIT");
+
+    setSessionCookie(res, createToken(user));
+
+    return sendYandexResult(res, oauth.flowId, {
+      status: "success",
+      isNewRegistration,
+    });
+
+  } catch (err) {
+    if (client) {
+      await client.query("ROLLBACK").catch(() => {});
+    }
+
+    console.error("Yandex OAuth error:", err.message);
+
+    return sendYandexResult(res, oauth.flowId, {
+      status: "error",
+      message: "Не удалось войти через Яндекс. Попробуйте ещё раз.",
+    });
+
+  } finally {
+    client?.release();
+  }
+});
+
+
+// -----------------------
 // AUTH: REGISTER
 // -----------------------
 
@@ -379,6 +740,63 @@ app.post("/api/auth/login", async (req, res) => {
         error: "Неверный email или пароль",
       });
     }
+
+
+    if (req.body?.linkYandex === true) {
+  let link;
+
+  try {
+    link = jwt.verify(
+      req.cookies[YANDEX_LINK_COOKIE],
+      yandexOAuthKey(),
+      {
+        audience: "metrictree-yandex-link",
+        algorithms: ["HS256"],
+      }
+    );
+  } catch {
+    return res.status(401).json({
+      error: "Срок привязки Яндекс ID истёк. Повторите авторизацию.",
+    });
+  }
+
+  if (link.email !== email || !link.yandexId) {
+    return res.status(400).json({
+      error: "Email аккаунта не совпадает",
+    });
+  }
+
+  try {
+    const linked = await pool.query(
+      `UPDATE users
+       SET yandex_id = $1
+       WHERE id = $2
+         AND email = $3
+         AND (yandex_id IS NULL OR yandex_id = $1)
+       RETURNING id`,
+      [link.yandexId, user.id, email]
+    );
+
+    if (linked.rowCount !== 1) {
+      return res.status(409).json({
+        error: "Не удалось привязать Яндекс ID",
+      });
+    }
+  } catch (err) {
+    if (err.code === "23505") {
+      return res.status(409).json({
+        error: "Яндекс ID уже привязан к другому аккаунту",
+      });
+    }
+
+    throw err;
+  }
+}
+
+res.clearCookie(
+  YANDEX_LINK_COOKIE,
+  yandexLinkCookieOptions()
+);
 
     const token = createToken(user);
     setSessionCookie(res, token);
